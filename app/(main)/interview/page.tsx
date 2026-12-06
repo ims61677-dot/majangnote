@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { createSupabaseBrowserClient } from '@/lib/supabase'
 import { sendPush } from '@/lib/pushNotify'
 import { FormRenderer, TemplateEditor } from '@/components/InterviewTemplate'
-import { buildHallTemplate, Tpl } from '@/lib/interviewSeed'
+import { buildHallTemplate, migrateTemplate, Tpl } from '@/lib/interviewSeed'
 
 const LIST_COLS = 'id,store_id,name,phone,phone_digits,part_id,part_name,scheduled_at,attend,result,result_reason,start_date,created_at,sms,interviewer'
 const RESULT_META: Record<string, { l: string; c: string; bg: string }> = {
@@ -25,6 +25,37 @@ const inp = {
   boxSizing: 'border-box' as const, fontFamily: 'inherit',
 }
 const bx = { background: '#fff', borderRadius: 14, border: '1px solid #E8ECF0', padding: 14, marginBottom: 10, boxShadow: '0 1px 4px rgba(0,0,0,0.04)' }
+
+// 문자 문구 (자리표시: {이름} {지점} {출근일}) — 대표가 ⚙️ 에서 지점별로 수정 가능
+const SMS_KEYS: { k: string; l: string }[] = [
+  { k: 'thanks', l: '면접 수고 문자' }, { k: 'pass', l: '합격 문자' }, { k: 'fail', l: '불합격 문자' },
+  { k: 'hold', l: '보류 문자' }, { k: 'before', l: '출근 전 확인 문자' },
+]
+const DEFAULT_SMS: Record<string, string> = {
+  thanks: '{이름}님 안녕하세요, {지점}입니다. 오늘 면접 보시느라 수고 많으셨습니다. 결과는 따로 안내드리겠습니다.',
+  pass: '{이름}님 안녕하세요, {지점}입니다. 면접 결과 합격하셨습니다. 축하드립니다! {출근일}부터 출근 부탁드립니다. 확인하셨으면 답장 부탁드려요.',
+  fail: '{이름}님 안녕하세요, {지점}입니다. 면접에 참여해주셔서 감사합니다. 아쉽게도 이번에는 함께하지 못하게 되었습니다. 좋은 결과 있으시길 바랍니다.',
+  hold: '{이름}님 안녕하세요, {지점}입니다. 면접에 참여해주셔서 감사합니다. 결과는 검토 후 다시 연락드리겠습니다.',
+  before: '{이름}님 안녕하세요, {지점}입니다. {출근일} 출근 예정이신 것 확인차 연락드립니다. 변동 사항이 있으면 알려주세요.',
+}
+const SMS_SETTING_KEY = 'interview_sms'
+function fmtStartDate(d?: string | null) {
+  if (!d) return '(출근일 입력 필요)'
+  const [y, m, dd] = d.split('-').map(Number)
+  const dt = new Date(y, m - 1, dd)
+  return `${m}월 ${dd}일(${DOW[dt.getDay()]})`
+}
+function fillSms(t: string, v: { name: string; store: string; start?: string | null }) {
+  return t.replace(/\{이름\}/g, v.name || '').replace(/\{지점\}/g, v.store || '').replace(/\{출근일\}/g, fmtStartDate(v.start))
+}
+async function loadSmsTemplates(supabase: any, storeId: string): Promise<Record<string, string>> {
+  try {
+    const { data } = await supabase.from('store_settings').select('value').eq('store_id', storeId).eq('key', SMS_SETTING_KEY).maybeSingle()
+    if (data?.value) return { ...DEFAULT_SMS, ...JSON.parse(data.value) }
+  } catch {}
+  return { ...DEFAULT_SMS }
+}
+const shortStore = (n?: string) => (n || '').replace(/^파스타랑W?\s*/, '')
 
 const digits = (s: string) => (s || '').replace(/\D/g, '')
 const pad = (n: number) => String(n).padStart(2, '0')
@@ -169,6 +200,7 @@ function DetailModal({ id, parts, store: storeProp, stores, user, isOwner, onClo
   const [answers, setAnswers] = useState<Record<string, any>>({})
   const [tpl, setTpl] = useState<Tpl>({ sections: [] })
   const [sms, setSms] = useState<Record<string, string>>({})
+  const [smsTpl, setSmsTpl] = useState<Record<string, string>>({ ...DEFAULT_SMS })
   const store = (row && (stores || []).find((x: any) => x.id === row.store_id)) || storeProp
 
   useEffect(() => { load() }, [id])
@@ -185,6 +217,7 @@ function DetailModal({ id, parts, store: storeProp, stores, user, isOwner, onClo
     })
     setAnswers(data.answers || {})
     setSms(data.sms || {})
+    setSmsTpl(await loadSmsTemplates(supabase, data.store_id))
     setTpl(data.template_snapshot || parts.find((p: any) => p.id === data.part_id)?.template || { sections: [] })
     setLoading(false)
   }
@@ -230,19 +263,12 @@ function DetailModal({ id, parts, store: storeProp, stores, user, isOwner, onClo
   }
 
   if (loading) return null
-  const sname = f.name || ''
-  const base = `${sname}님 안녕하세요, 파스타랑 ${store.name}입니다.`
-  const resultMsg = f.result === 'pass'
-    ? `${base} 면접 결과 합격하셨습니다. 축하드립니다! 출근 일정은 따로 안내드리겠습니다.`
-    : f.result === 'fail'
-      ? `${base} 면접에 참여해주셔서 감사합니다. 아쉽게도 이번에는 함께하지 못하게 되었습니다. 좋은 결과 있으시길 바랍니다.`
-      : f.result === 'hold'
-        ? `${base} 면접에 참여해주셔서 감사합니다. 결과는 검토 후 다시 연락드리겠습니다.`
-        : ''
+  const vars = { name: f.name || '', store: store.name || '', start: f.start_date }
+  const bodyOf = (k: string) => fillSms(smsTpl[k] ?? DEFAULT_SMS[k] ?? '', vars)
   const SMS_ITEMS = [
-    { key: 'thanks', label: '면접 수고 문자', body: `${base} 오늘 면접 보시느라 수고 많으셨습니다. 결과는 따로 안내드리겠습니다.` },
-    { key: 'result', label: '합격/불합격 결과 문자', body: resultMsg },
-    { key: 'before', label: '출근 전 확인 문자', body: `${base} ${f.start_date ? `${f.start_date}에` : ''} 출근 예정이신 것 확인차 연락드립니다. 변동 사항이 있으면 알려주세요.` },
+    { key: 'thanks', label: '면접 수고 문자', body: bodyOf('thanks') },
+    { key: 'result', label: f.result ? `${RESULT_META[f.result].l} 결과 문자` : '합격/불합격 결과 문자', body: f.result ? bodyOf(f.result) : '' },
+    { key: 'before', label: '출근 전 확인 문자', body: bodyOf('before') },
   ]
   const lbl = { fontSize: 11, color: '#999', fontWeight: 600, marginBottom: 4 } as const
 
@@ -325,6 +351,8 @@ function DetailModal({ id, parts, store: storeProp, stores, user, isOwner, onClo
                   </div>
                   <div style={{ flex: 1 }}>
                     <div style={{ fontSize: 13, fontWeight: 600, color: '#1a1a2e' }}>{s.label}</div>
+                    {s.body && <div style={{ fontSize: 10.5, color: '#999', lineHeight: 1.5, marginTop: 2 }}>{s.body}</div>}
+                    {(s.key === 'result' && f.result === 'pass' || s.key === 'before') && !f.start_date && <div style={{ fontSize: 10, color: '#E8590C', marginTop: 2 }}>⚠️ 위 "출근 예정일"을 입력하면 날짜·요일이 문자에 자동으로 들어가요</div>}
                     {done && <div style={{ fontSize: 10, color: '#00B894' }}>{fmtDT(done)} 보냄</div>}
                   </div>
                   {f.phone && s.body ? (
@@ -346,6 +374,47 @@ function DetailModal({ id, parts, store: storeProp, stores, user, isOwner, onClo
   )
 }
 
+// ───────── 문자 문구 편집 (대표, 지점별) ─────────
+function SmsTemplateEditor({ storeId, storeName }: { storeId: string; storeName: string }) {
+  const supabase = createSupabaseBrowserClient()
+  const [tpl, setTpl] = useState<Record<string, string>>({ ...DEFAULT_SMS })
+  const [saving, setSaving] = useState(false)
+  useEffect(() => { loadSmsTemplates(supabase, storeId).then(setTpl) }, [storeId])
+  const sample = new Date(Date.now() + 3 * 86400000)
+  const sampleStart = `${sample.getFullYear()}-${pad(sample.getMonth() + 1)}-${pad(sample.getDate())}`
+
+  async function save() {
+    setSaving(true)
+    const { error } = await supabase.from('store_settings').upsert(
+      { store_id: storeId, key: SMS_SETTING_KEY, value: JSON.stringify(tpl), updated_at: new Date().toISOString() },
+      { onConflict: 'store_id,key' }
+    )
+    setSaving(false)
+    if (error) alert('저장 실패: ' + error.message); else alert('✅ 문자 문구가 저장되었어요')
+  }
+
+  return (
+    <div style={{ ...bx, marginTop: 14 }}>
+      <div style={{ fontSize: 14, fontWeight: 800, marginBottom: 4 }}>✉️ 문자 문구 (이 지점)</div>
+      <div style={{ fontSize: 11, color: '#999', lineHeight: 1.6, marginBottom: 10 }}>
+        자리표시를 넣으면 보낼 때 자동으로 채워져요.<br />
+        <b>{'{이름}'}</b> 면접자 이름 · <b>{'{지점}'}</b> 지점명 · <b>{'{출근일}'}</b> 출근 예정일과 요일 (예: 12월 8일(화))
+      </div>
+      {SMS_KEYS.map(o => (
+        <div key={o.k} style={{ marginBottom: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', marginBottom: 4 }}>
+            <span style={{ fontSize: 12, fontWeight: 700, flex: 1 }}>{o.l}</span>
+            <button onClick={() => setTpl(p => ({ ...p, [o.k]: DEFAULT_SMS[o.k] }))} style={{ fontSize: 10, color: '#999', background: 'none', border: 'none', cursor: 'pointer' }}>기본값으로</button>
+          </div>
+          <textarea value={tpl[o.k] || ''} onChange={e => setTpl(p => ({ ...p, [o.k]: e.target.value }))} rows={3} style={{ ...inp, resize: 'vertical' }} />
+          <div style={{ fontSize: 10.5, color: '#6C5CE7', marginTop: 3, lineHeight: 1.5 }}>미리보기: {fillSms(tpl[o.k] || '', { name: '홍길동', store: storeName, start: sampleStart })}</div>
+        </div>
+      ))}
+      <button onClick={save} disabled={saving} style={{ width: '100%', padding: 11, borderRadius: 10, border: 'none', background: saving ? '#ccc' : '#6C5CE7', color: '#fff', fontSize: 13, fontWeight: 800, cursor: 'pointer' }}>{saving ? '저장 중...' : '문자 문구 저장'}</button>
+    </div>
+  )
+}
+
 // ───────── 메인 ─────────
 export default function InterviewPage() {
   const supabase = createSupabaseBrowserClient()
@@ -356,7 +425,7 @@ export default function InterviewPage() {
   const [loading, setLoading] = useState(true)
   const [parts, setParts] = useState<any[]>([])
   const [list, setList] = useState<any[]>([])
-  const [filter, setFilter] = useState('all')
+  const [filter, setFilter] = useState('todo')
   const [showForms, setShowForms] = useState(false)
   const [q, setQ] = useState('')
   const [searchRes, setSearchRes] = useState<any[] | null>(null)
@@ -426,6 +495,19 @@ export default function InterviewPage() {
       const { data: created } = await supabase.from('interview_parts').insert({ store_id: sid, name: '홀 직원', template: buildHallTemplate() }).select().single()
       if (created) partRows = [...partRows, created]
     }
+    if (owner) {
+      const migrated: any[] = []
+      for (const pr of partRows) {
+        const tplNow = pr.template || { sections: [] }
+        if ((tplNow.sections || []).length === 0) { migrated.push(pr); continue }
+        const r = migrateTemplate(tplNow)
+        if (r.changed) {
+          const { error: mErr } = await supabase.from('interview_parts').update({ template: r.tpl }).eq('id', pr.id)
+          migrated.push(mErr ? pr : { ...pr, template: r.tpl })
+        } else migrated.push(pr)
+      }
+      partRows = migrated
+    }
     setParts(partRows); setList(l || [])
     setTick(t => t + 1)
     setLoading(false)
@@ -483,26 +565,37 @@ export default function InterviewPage() {
   const todo = list.filter(isTodo).sort((a, b) => ts(a) - ts(b))
   const todoWhy = (i: any) => i.attend === 'came' && !i.result ? '결과 입력 필요' : i.attend === 'scheduled' ? (ts(i) < startToday ? '왔는지 확인 필요' : '오늘 면접') : `문자 미발송: ${smsMissing(i).join(', ')}`
 
-  const matches = (i: any, f: string) => {
-    if (f === 'scheduled') return i.attend === 'scheduled'
-    if (f === 'sms') return smsMissing(i).length > 0
-    if (f === 'startsoon') return i.result === 'pass' && i.start_date && i.start_date >= todayStr
-    if (f === 'no_show') return i.attend === 'no_show'
-    return i.result === f
-  }
-  const FILTERS = [
-    { k: 'all', l: '전체' }, { k: 'todo', l: '처리 필요' }, { k: 'scheduled', l: '예정' }, { k: 'sms', l: '문자 미발송' }, { k: 'pass', l: '합격' },
-    { k: 'hold', l: '보류' }, { k: 'fail', l: '불합격' }, { k: 'startsoon', l: '출근 예정' }, { k: 'no_show', l: '안 옴' },
+  // 업무 단계별 묶음
+  const byTime = (x: any, y: any) => ts(x) - ts(y)
+  const todayList = todo.filter(i => i.attend === 'scheduled' && ts(i) >= startToday).sort(byTime)
+  const overdueList = todo.filter(i => i.attend === 'scheduled' && ts(i) < startToday).sort(byTime)
+  const needResult = todo.filter(i => i.attend === 'came' && !i.result).sort(byTime)
+  const needSms = todo.filter(i => i.attend !== 'scheduled' && !(i.attend === 'came' && !i.result)).sort((x, y) => ts(y) - ts(x))
+
+  const sched = list.filter(i => i.attend === 'scheduled').sort(byTime)
+  const schedToday = sched.filter(i => ts(i) < startTomorrow)
+  const schedTomorrow = sched.filter(i => ts(i) >= startTomorrow && ts(i) < startTomorrow + 86400000)
+  const schedLater = sched.filter(i => ts(i) >= startTomorrow + 86400000)
+
+  const passed = list.filter(i => i.result === 'pass')
+  const soon = passed.filter(i => i.start_date && i.start_date >= todayStr).sort((x, y) => String(x.start_date).localeCompare(String(y.start_date)))
+  const soonIds = new Set(soon.map(i => i.id))
+  const passOther = passed.filter(i => !soonIds.has(i.id)).sort((x, y) => ts(y) - ts(x))
+
+  const holds = list.filter(i => i.result === 'hold').sort((x, y) => ts(y) - ts(x))
+  const fails = list.filter(i => i.result === 'fail').sort((x, y) => ts(y) - ts(x))
+  const noShows = list.filter(i => !i.result && (i.attend === 'no_show' || i.attend === 'cancelled')).sort((x, y) => ts(y) - ts(x))
+  const closedCount = holds.length + fails.length + noShows.length
+
+  const TABS: { k: string; l: string; n: number; alert?: boolean }[] = [
+    { k: 'todo', l: '처리 필요', n: todo.length, alert: true },
+    { k: 'scheduled', l: '면접 예정', n: sched.length },
+    { k: 'pass', l: '합격', n: passed.length },
+    { k: 'closed', l: '보류·불합격', n: closedCount },
+    { k: 'all', l: '전체', n: list.length },
   ]
-  const count = (k: string) => k === 'all' ? list.length : k === 'todo' ? todo.length : list.filter(i => matches(i, k)).length
 
-  const rest = list.filter(i => !isTodo(i))
-  const upcoming = rest.filter(i => i.attend === 'scheduled').sort((a, b) => ts(a) - ts(b))
-  const past = rest.filter(i => i.attend !== 'scheduled').sort((a, b) => ts(b) - ts(a))
-  const filtered = filter === 'all' || filter === 'todo' ? [] : list.filter(i => matches(i, filter))
-    .sort((a, b) => filter === 'startsoon' ? String(a.start_date).localeCompare(String(b.start_date)) : filter === 'scheduled' ? ts(a) - ts(b) : ts(b) - ts(a))
-
-  const storeLabel = (i: any) => (isOwner && stores.length > 1 && scope === 'all') ? stores.find((x: any) => x.id === i.store_id)?.name : undefined
+  const storeLabel = (i: any) => (isOwner && stores.length > 1 && scope === 'all') ? shortStore(stores.find((x: any) => x.id === i.store_id)?.name) : undefined
 
   const Group = ({ title, items, color, why }: { title: string; items: any[]; color?: string; why?: boolean }) => items.length === 0 ? null : (
     <div style={{ marginBottom: 14 }}>
@@ -537,7 +630,7 @@ export default function InterviewPage() {
           {stores.length > 1 && (
             <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
               {stores.map((x: any) => (
-                <button key={x.id} onClick={() => setFormStore(x.id)} style={{ flex: 1, padding: '8px 0', borderRadius: 10, fontSize: 12, fontWeight: 800, cursor: 'pointer', border: 'none', background: formStore === x.id ? '#1a1a2e' : '#fff', color: formStore === x.id ? '#fff' : '#888', boxShadow: formStore === x.id ? 'none' : '0 1px 3px rgba(0,0,0,0.06)' }}>{x.name}</button>
+                <button key={x.id} onClick={() => setFormStore(x.id)} style={{ flex: 1, padding: '8px 0', borderRadius: 10, fontSize: 12, fontWeight: 800, cursor: 'pointer', border: 'none', background: formStore === x.id ? '#1a1a2e' : '#fff', color: formStore === x.id ? '#fff' : '#888', boxShadow: formStore === x.id ? 'none' : '0 1px 3px rgba(0,0,0,0.06)' }}>{shortStore(x.name)}</button>
               ))}
             </div>
           )}
@@ -558,6 +651,7 @@ export default function InterviewPage() {
             </label>
             <button onClick={addPart} style={{ width: '100%', padding: 11, borderRadius: 10, border: 'none', background: '#6C5CE7', color: '#fff', fontSize: 13, fontWeight: 800, cursor: 'pointer' }}>파트 만들기</button>
           </div>
+          <SmsTemplateEditor key={formStore || store.id} storeId={formStore || store.id} storeName={stores.find((x: any) => x.id === (formStore || store.id))?.name || store.name} />
         </>
       ) : (
         <>
@@ -576,18 +670,18 @@ export default function InterviewPage() {
             <>
               {isOwner && stores.length > 1 && (
                 <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
-                  {[{ id: 'all', name: '전지점' }, ...stores].map((x: any) => (
+                  {[{ id: 'all', name: '전지점' }, ...stores.map((x: any) => ({ ...x, name: shortStore(x.name) }))].map((x: any) => (
                     <button key={x.id} onClick={() => setScope(x.id)} style={{ flex: 1, padding: '8px 0', borderRadius: 10, fontSize: 12, fontWeight: 800, cursor: 'pointer', border: 'none', background: scope === x.id ? '#1a1a2e' : '#fff', color: scope === x.id ? '#fff' : '#888', boxShadow: scope === x.id ? 'none' : '0 1px 3px rgba(0,0,0,0.06)' }}>{x.name}</button>
                   ))}
                 </div>
               )}
-              <div style={{ display: 'flex', gap: 6, overflowX: 'auto', paddingBottom: 4, marginBottom: 12 }}>
-                {FILTERS.map(o => {
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 5, marginBottom: 14 }}>
+                {TABS.map(o => {
                   const on = filter === o.k
-                  const c = count(o.k)
                   return (
-                    <button key={o.k} onClick={() => setFilter(o.k)} style={{ flexShrink: 0, padding: '6px 12px', borderRadius: 16, fontSize: 12, fontWeight: 700, cursor: 'pointer', border: `1px solid ${on ? '#6C5CE7' : '#E0E4E8'}`, background: on ? 'rgba(108,92,231,0.1)' : '#fff', color: on ? '#6C5CE7' : '#888' }}>
-                      {o.l}{c > 0 ? ` ${c}` : ''}
+                    <button key={o.k} onClick={() => setFilter(o.k)} style={{ padding: '9px 2px', borderRadius: 11, cursor: 'pointer', border: on ? '2px solid #6C5CE7' : '1px solid #E8ECF0', background: on ? 'rgba(108,92,231,0.08)' : '#fff', color: on ? '#6C5CE7' : '#666', lineHeight: 1.25 }}>
+                      <div style={{ fontSize: 11, fontWeight: 700 }}>{o.l}</div>
+                      <div style={{ fontSize: 16, fontWeight: 800, marginTop: 2, color: o.alert && o.n > 0 ? '#E84393' : on ? '#6C5CE7' : '#1a1a2e' }}>{o.n}</div>
                     </button>
                   )
                 })}
@@ -595,18 +689,37 @@ export default function InterviewPage() {
 
               {loading ? <div style={{ textAlign: 'center', padding: 40, color: '#bbb' }}>불러오는 중...</div> : (
                 <>
-                  {filter === 'all' && (
-                    <>
-                      <Group title="🔔 처리 필요" items={todo} color="#E84393" why />
-                      <Group title="📅 다가오는 면접" items={upcoming} />
-                      <Group title="📋 지난 면접" items={past} color="#888" />
-                      {list.length === 0 && <div style={{ textAlign: 'center', padding: 40, color: '#bbb', fontSize: 13 }}>등록된 면접이 없어요<br />오른쪽 위 "+ 면접 예약"으로 등록해보세요</div>}
-                    </>
-                  )}
-                  {filter === 'todo' && (todo.length === 0 ? <div style={{ textAlign: 'center', padding: 40, color: '#bbb', fontSize: 13 }}>🎉 처리할 면접이 없어요</div> : <Group title="🔔 처리 필요" items={todo} color="#E84393" why />)}
-                  {filter !== 'all' && filter !== 'todo' && (filtered.length === 0
+                  {filter === 'todo' && (todo.length === 0
+                    ? <div style={{ textAlign: 'center', padding: 40, color: '#bbb', fontSize: 13 }}>🎉 지금 처리할 면접이 없어요</div>
+                    : <>
+                        <Group title="🔔 오늘 면접" items={todayList} color="#6C5CE7" />
+                        <Group title="⚠️ 왔는지 확인 필요 (지난 예약)" items={overdueList} color="#E84393" />
+                        <Group title="📝 결과 입력 필요" items={needResult} color="#B8860B" />
+                        <Group title="✉️ 문자 미발송" items={needSms} color="#E8590C" />
+                      </>)}
+                  {filter === 'scheduled' && (sched.length === 0
+                    ? <div style={{ textAlign: 'center', padding: 40, color: '#bbb', fontSize: 13 }}>예정된 면접이 없어요<br />오른쪽 위 "+ 면접 예약"으로 등록해보세요</div>
+                    : <>
+                        <Group title="오늘" items={schedToday} color="#6C5CE7" />
+                        <Group title="내일" items={schedTomorrow} color="#6C5CE7" />
+                        <Group title="이후" items={schedLater} color="#888" />
+                      </>)}
+                  {filter === 'pass' && (passed.length === 0
+                    ? <div style={{ textAlign: 'center', padding: 40, color: '#bbb', fontSize: 13 }}>합격한 면접자가 없어요</div>
+                    : <>
+                        <Group title="🗓 출근 예정 (출근일 순)" items={soon} color="#00B894" />
+                        <Group title="출근일 미정 / 이미 지난 합격자" items={passOther} color="#888" />
+                      </>)}
+                  {filter === 'closed' && (closedCount === 0
                     ? <div style={{ textAlign: 'center', padding: 40, color: '#bbb', fontSize: 13 }}>해당하는 면접이 없어요</div>
-                    : filtered.map(i => <InterviewCard key={i.id} it={i} storeName={storeLabel(i)} onClick={() => setOpenId(i.id)} />))}
+                    : <>
+                        <Group title="⏸ 보류" items={holds} color="#B8860B" />
+                        <Group title="❌ 불합격" items={fails} color="#E84393" />
+                        <Group title="🚫 안 옴 · 취소" items={noShows} color="#888" />
+                      </>)}
+                  {filter === 'all' && (list.length === 0
+                    ? <div style={{ textAlign: 'center', padding: 40, color: '#bbb', fontSize: 13 }}>등록된 면접이 없어요<br />오른쪽 위 "+ 면접 예약"으로 등록해보세요</div>
+                    : [...list].sort((x, y) => ts(y) - ts(x)).map(i => <InterviewCard key={i.id} it={i} storeName={storeLabel(i)} onClick={() => setOpenId(i.id)} />))}
                 </>
               )}
             </>

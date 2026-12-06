@@ -8,7 +8,7 @@ export type TplItem = {
   options?: string    // 체크박스 항목 (한 줄에 하나)
 }
 export type TplSection = { id: string; title: string; note?: string; items: TplItem[] }
-export type Tpl = { sections: TplSection[] }
+export type Tpl = { sections: TplSection[]; migrated?: string[] }
 
 let _n = 0
 export const newId = () => `i${Date.now().toString(36)}${(_n++).toString(36)}${Math.random().toString(36).slice(2, 5)}`
@@ -30,6 +30,7 @@ export function buildHallTemplate(): Tpl {
         Q('최근 퇴사 이유', '최근 직장을 그만두신 이유가 어떻게 되세요?',
           '❌ 반복적인 남 탓과 책임 회피\n✅ 객관적인 상황 설명 및 본인의 개선점 인지\n➖ 이사 등 불가피한 외부 사유는 무방'),
         T('타 매장 지원 여부'), T('보건증 보유 여부'), T('근무 가능 시작일'),
+        Q('근속 의지 (예상 근무 기간)', '얼마나 오래 근무하실 생각이세요?'),
         T('부모님 인지 여부 (미성년자만)', '동의서 받을 수 있는지'),
       ]),
       S('2. 첫인상 체크', [
@@ -54,8 +55,9 @@ export function buildHallTemplate(): Tpl {
         Q('b. 무단퇴사 경험', '혹시 이전 직장에서 사전 협의 없이 갑자기 출근을 그만두거나 당일 퇴사를 통보했던 경험이 있으세요?\n※ 경험이 있다면 당시 상황, 연락 여부 및 대응 방식을 추가 확인합니다.'),
         Q('c. 돌발 퇴사 상황', '저희 매장에서 근무하시다가 개인적인 사정으로 갑자기 그만둬야 하는 상황이 생긴다면 어떻게 하실 것 같으세요?',
           '✅ 사전 연락 및 회사와 일정 협의\n✅ 가능한 범위에서 인수인계 협조\n❌ 정당한 사유 없이 연락 및 협의를 회피하는 태도'),
-        Q('서비스직에서 중요한 것', '서비스업에서 가장 중요한 게 뭐라고 생각하세요?\n손님 입장에서 좋은 서비스를 받았다고 느끼는 순간은 언제라고 생각하세요?',
+        Q('서비스업에서 중요한 점', '서비스업에서 가장 중요한 게 뭐라고 생각하세요?',
           '✅ 책임감, 친절, 배려, 고객 관점\n⚠️ 추상적인 답변만 하는 경우\n❌ 고객 응대에 대한 기본적인 이해 부족'),
+        Q('고객으로서 좋았던 서비스', '손님 입장에서 좋은 서비스를 받았다고 느끼는 순간은 언제라고 생각하세요?'),
         Q('이벤트 복장 수용', '크리스마스나 할로윈 등 매장 이벤트에 맞춰 산타 모자나 머리띠 같은 소품을 착용하는 건 괜찮으세요?'),
       ]),
       S('5. 홀 운영 매뉴얼 및 실무 적합성 (필수 질문)', [
@@ -94,11 +96,56 @@ export function buildHallTemplate(): Tpl {
         N('※ 추가 및 연장 근무는 관련 법령과 근로계약에 따라 협의하고 처리합니다.'),
       ]),
       S('8. 마무리 확인', [
-        Q('① 근속 의지', '얼마나 오래 근무하실 생각이세요?'),
-        Q('② 타 매장 병행 여부', '현재 다른 매장에서 근무하고 계시거나 병행할 예정이 있으세요?'),
+        Q('① 타 매장 병행 여부', '현재 다른 매장에서 근무하고 계시거나 병행할 예정이 있으세요?'),
         L('병행 여부 및 스케줄 충돌 가능성'),
         L('지원자의 질문', '질문 받기'),
       ]),
     ],
   }
+}
+
+// ── 기존 양식 자동 정리 (한 번만 적용, 다른 수정은 건드리지 않음) ──
+// m1: "근속 의지" 질문을 "근무 가능 시작일" 바로 아래로 이동 + "서비스직에서 중요한 것"을 두 질문으로 분리
+export function migrateTemplate(tpl: Tpl): { tpl: Tpl; changed: boolean } {
+  const done = tpl.migrated || []
+  if (done.includes('m1')) return { tpl, changed: false }
+  const t: Tpl = JSON.parse(JSON.stringify(tpl))
+  let changed = false
+
+  // 1) 근속 의지 이동
+  let from = -1, fromIdx = -1
+  t.sections.forEach((sec, si) => sec.items.forEach((it, ii) => {
+    if (from < 0 && it.type === 'question' && (it.text || '').includes('얼마나 오래 근무하실')) { from = si; fromIdx = ii }
+  }))
+  let anchorSi = -1, anchorIi = -1
+  t.sections.forEach((sec, si) => sec.items.forEach((it, ii) => {
+    if (anchorSi < 0 && (it.label || '').trim() === '근무 가능 시작일') { anchorSi = si; anchorIi = ii }
+  }))
+  if (from >= 0 && anchorSi >= 0 && !(from === anchorSi && fromIdx === anchorIi + 1)) {
+    const [moved] = t.sections[from].items.splice(fromIdx, 1)
+    moved.label = '근속 의지 (예상 근무 기간)'
+    if (from === anchorSi && fromIdx < anchorIi) anchorIi -= 1
+    t.sections[anchorSi].items.splice(anchorIi + 1, 0, moved)
+    changed = true
+  }
+
+  // 2) 서비스직 질문 분리
+  t.sections.forEach(sec => {
+    const idx = sec.items.findIndex(it => it.type === 'question' && (it.label || '').trim() === '서비스직에서 중요한 것' && (it.text || '').includes('\n'))
+    if (idx >= 0) {
+      const it = sec.items[idx]
+      const [l1, ...rest] = (it.text || '').split('\n')
+      sec.items.splice(idx, 1,
+        { ...it, label: '서비스업에서 중요한 점', text: l1 },
+        { id: newId(), type: 'question', label: '고객으로서 좋았던 서비스', text: rest.join('\n') },
+      )
+      changed = true
+    }
+  })
+
+  // 근속 의지를 위로 옮긴 뒤 번호 정리
+  t.sections.forEach(sec => sec.items.forEach(it => { if ((it.label || '').trim() === '② 타 매장 병행 여부') it.label = '① 타 매장 병행 여부' }))
+
+  t.migrated = [...done, 'm1']
+  return { tpl: t, changed: true || changed }
 }
