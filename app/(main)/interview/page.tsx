@@ -5,7 +5,9 @@ import { sendPush } from '@/lib/pushNotify'
 import { FormRenderer, TemplateEditor } from '@/components/InterviewTemplate'
 import { buildHallTemplate, migrateTemplate, Tpl } from '@/lib/interviewSeed'
 
-const LIST_COLS = 'id,store_id,name,phone,phone_digits,part_id,part_name,scheduled_at,attend,result,result_reason,start_date,created_at,sms,interviewer'
+const BASE_COLS = 'id,store_id,name,phone,phone_digits,part_id,part_name,scheduled_at,attend,result,result_reason,start_date,created_at,sms,interviewer'
+// channel 칸이 아직 없는 DB(SQL 실행 전)에서도 목록이 깨지지 않도록 처음 한 번 확인해요
+let LIST_COLS = BASE_COLS + ',channel'
 const RESULT_META: Record<string, { l: string; c: string; bg: string }> = {
   pass: { l: '합격', c: '#00B894', bg: 'rgba(0,184,148,0.12)' },
   fail: { l: '불합격', c: '#E84393', bg: 'rgba(232,67,147,0.12)' },
@@ -55,6 +57,22 @@ async function loadSmsTemplates(supabase: any, storeId: string): Promise<Record<
   } catch {}
   return { ...DEFAULT_SMS }
 }
+// 지원 경로(채널) — 지점별 목록은 store_settings 에 저장
+const CHANNEL_KEY = 'interview_channels'
+const DEFAULT_CHANNELS = ['알바몬', '당근', '사람인']
+async function loadChannels(supabase: any, storeId: string): Promise<string[]> {
+  try {
+    const { data } = await supabase.from('store_settings').select('value').eq('store_id', storeId).eq('key', CHANNEL_KEY).maybeSingle()
+    if (data?.value) { const arr = JSON.parse(data.value); if (Array.isArray(arr)) return arr }
+  } catch {}
+  return [...DEFAULT_CHANNELS]
+}
+async function saveChannels(supabase: any, storeId: string, arr: string[]) {
+  return supabase.from('store_settings').upsert(
+    { store_id: storeId, key: CHANNEL_KEY, value: JSON.stringify(arr), updated_at: new Date().toISOString() },
+    { onConflict: 'store_id,key' }
+  )
+}
 const shortStore = (n?: string) => (n || '').replace(/^파스타랑W?\s*/, '')
 
 const digits = (s: string) => (s || '').replace(/\D/g, '')
@@ -102,6 +120,7 @@ function InterviewCard({ it, onClick, storeName }: { it: any; onClick: () => voi
         <span style={{ fontSize: 14, fontWeight: 800, color: '#1a1a2e' }}>{it.name}</span>
         {storeName && <span style={{ fontSize: 10, padding: '2px 7px', borderRadius: 7, background: '#FFF1EA', color: '#FF6B35', fontWeight: 700 }}>{storeName}</span>}
         {it.part_name && <span style={{ fontSize: 10, padding: '2px 7px', borderRadius: 7, background: '#F1EFFC', color: '#6C5CE7', fontWeight: 700 }}>{it.part_name}</span>}
+        {it.channel && <span style={{ fontSize: 10, padding: '2px 7px', borderRadius: 7, background: '#F1F3F5', color: '#777', fontWeight: 600 }}>{it.channel}</span>}
         {it.result && <Badge meta={RESULT_META[it.result]} />}
         {!it.result && <Badge meta={ATTEND_META[it.attend] || ATTEND_META.scheduled} />}
         <span style={{ marginLeft: 'auto', fontSize: 11, color: '#999' }}>{fmtDT(it.scheduled_at)}</span>
@@ -136,6 +155,19 @@ function NewModal({ parts, store, stores, dupStoreIds, user, accessFrom, onClose
   const [when, setWhen] = useState('')
   const [memo, setMemo] = useState('')
   const [saving, setSaving] = useState(false)
+  const [channels, setChannels] = useState<string[]>([...DEFAULT_CHANNELS])
+  const [channel, setChannel] = useState('')
+  const [addingCh, setAddingCh] = useState(false)
+  const [newCh, setNewCh] = useState('')
+  useEffect(() => { loadChannels(supabase, storeId).then(setChannels); setChannel('') }, [storeId])
+
+  async function addChannel() {
+    const nm = newCh.trim()
+    if (!nm) { setAddingCh(false); return }
+    const next = channels.includes(nm) ? channels : [...channels, nm]
+    setChannels(next); setChannel(nm); setNewCh(''); setAddingCh(false)
+    await saveChannels(supabase, storeId, next)
+  }
 
   async function submit() {
     if (!name.trim()) { alert('이름을 입력해주세요'); return }
@@ -161,6 +193,7 @@ function NewModal({ parts, store, stores, dupStoreIds, user, accessFrom, onClose
       store_id: storeId, part_id: part?.id || null, part_name: part?.name || null,
       name: name.trim(), phone: phone.trim() || null, phone_digits: dg || null,
       scheduled_at: new Date(when).toISOString(), memo: memo.trim() || null, created_by: user.nm,
+      ...(channel ? { channel } : {}),
     })
     if (error) { alert('저장 실패: ' + error.message); setSaving(false); return }
     sendPush('interview', storeId, '📅 면접 예약', `${name.trim()}${part ? `(${part.name})` : ''} · ${fmtDT(new Date(when).toISOString())}`, '/interview', user.id, ['owner', 'manager'])
@@ -177,6 +210,20 @@ function NewModal({ parts, store, stores, dupStoreIds, user, accessFrom, onClose
           </select>
         )}
         <input value={name} onChange={e => setName(e.target.value)} placeholder="이름" style={{ ...inp, marginBottom: 8 }} />
+        <div style={{ fontSize: 11, color: '#999', fontWeight: 600, margin: '2px 0 5px' }}>지원 경로</div>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+          {channels.map(c => (
+            <button key={c} onClick={() => setChannel(channel === c ? '' : c)} style={{ padding: '7px 13px', borderRadius: 16, fontSize: 12, fontWeight: 700, cursor: 'pointer', border: `1px solid ${channel === c ? '#6C5CE7' : '#E0E4E8'}`, background: channel === c ? 'rgba(108,92,231,0.12)' : '#fff', color: channel === c ? '#6C5CE7' : '#777' }}>{c}</button>
+          ))}
+          {addingCh ? (
+            <span style={{ display: 'inline-flex', gap: 4 }}>
+              <input autoFocus value={newCh} onChange={e => setNewCh(e.target.value)} onKeyDown={e => e.key === 'Enter' && addChannel()} placeholder="채널 이름" style={{ ...inp, width: 110, padding: '6px 10px', fontSize: 12 }} />
+              <button onClick={addChannel} style={{ padding: '6px 10px', borderRadius: 10, border: 'none', background: '#6C5CE7', color: '#fff', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>추가</button>
+            </span>
+          ) : (
+            <button onClick={() => setAddingCh(true)} style={{ padding: '7px 13px', borderRadius: 16, fontSize: 12, fontWeight: 700, cursor: 'pointer', border: '1px dashed #bbb', background: '#fff', color: '#999' }}>+ 직접 추가</button>
+          )}
+        </div>
         <input value={phone} onChange={e => setPhone(e.target.value)} placeholder="연락처 (010-0000-0000)" inputMode="tel" style={{ ...inp, marginBottom: 8 }} />
         <select value={partId} onChange={e => setPartId(e.target.value)} style={{ ...inp, marginBottom: 8 }}>
           {storeParts.length === 0 && <option value="">(파트 없음 — 양식 관리에서 먼저 만들어주세요)</option>}
@@ -201,6 +248,7 @@ function DetailModal({ id, parts, store: storeProp, stores, user, isOwner, onClo
   const [tpl, setTpl] = useState<Tpl>({ sections: [] })
   const [sms, setSms] = useState<Record<string, string>>({})
   const [smsTpl, setSmsTpl] = useState<Record<string, string>>({ ...DEFAULT_SMS })
+  const [chList, setChList] = useState<string[]>([...DEFAULT_CHANNELS])
   const store = (row && (stores || []).find((x: any) => x.id === row.store_id)) || storeProp
 
   useEffect(() => { load() }, [id])
@@ -210,7 +258,7 @@ function DetailModal({ id, parts, store: storeProp, stores, user, isOwner, onClo
     if (!data) { alert('면접 정보를 찾을 수 없어요'); onClose(); return }
     setRow(data)
     setF({
-      name: data.name || '', phone: data.phone || '', part_id: data.part_id || '',
+      name: data.name || '', phone: data.phone || '', channel: data.channel || '', part_id: data.part_id || '',
       when: toLocalInput(data.scheduled_at), attend: data.attend || 'scheduled', memo: data.memo || '',
       result: data.result || '', result_reason: data.result_reason || '', start_date: data.start_date || '',
       desired_pay: data.desired_pay || '', agreed_pay: data.agreed_pay || '', summary: data.summary || '',
@@ -218,6 +266,7 @@ function DetailModal({ id, parts, store: storeProp, stores, user, isOwner, onClo
     setAnswers(data.answers || {})
     setSms(data.sms || {})
     setSmsTpl(await loadSmsTemplates(supabase, data.store_id))
+    setChList(await loadChannels(supabase, data.store_id))
     setTpl(data.template_snapshot || parts.find((p: any) => p.id === data.part_id)?.template || { sections: [] })
     setLoading(false)
   }
@@ -244,6 +293,7 @@ function DetailModal({ id, parts, store: storeProp, stores, user, isOwner, onClo
       answers, template_snapshot: tpl, sms,
       result: f.result || null, result_reason: f.result_reason.trim() || null, start_date: f.start_date || null,
       desired_pay: f.desired_pay.trim() || null, agreed_pay: f.agreed_pay.trim() || null, summary: f.summary.trim() || null,
+      ...('channel' in row ? { channel: f.channel || null } : {}),
       interviewer: row.interviewer || user.nm, interviewer_id: row.interviewer_id || user.id,
       interviewed_at: row.interviewed_at || ((hasAnswers || f.result) ? new Date().toISOString() : null),
       updated_at: new Date().toISOString(),
@@ -306,6 +356,15 @@ function DetailModal({ id, parts, store: storeProp, stores, user, isOwner, onClo
               </div>
               <div style={{ flex: 1.2 }}><div style={lbl}>면접 일시</div><input type="datetime-local" value={f.when} onChange={e => set('when', e.target.value)} style={inp} /></div>
             </div>
+            {'channel' in row && (
+              <div style={{ marginBottom: 8 }}>
+                <div style={lbl}>지원 경로</div>
+                <select value={f.channel} onChange={e => set('channel', e.target.value)} style={inp}>
+                  <option value="">(선택 안 함)</option>
+                  {[...chList, ...(f.channel && !chList.includes(f.channel) ? [f.channel] : [])].map(c => <option key={c} value={c}>{c}</option>)}
+                </select>
+              </div>
+            )}
             <div style={lbl}>면접 참석</div>
             <div style={{ display: 'flex', gap: 6, marginBottom: 8 }}>
               {[{ k: 'scheduled', l: '예정' }, { k: 'came', l: '✅ 옴' }, { k: 'no_show', l: '❌ 안 옴' }, { k: 'cancelled', l: '취소' }].map(o => (
@@ -369,6 +428,68 @@ function DetailModal({ id, parts, store: storeProp, stores, user, isOwner, onClo
           {isOwner && <button onClick={remove} style={{ padding: '12px 14px', borderRadius: 12, border: '1px solid rgba(232,67,147,0.3)', background: '#fff', color: '#E84393', fontSize: 13, fontWeight: 700, cursor: 'pointer' }}>🗑</button>}
           <button onClick={save} disabled={saving} style={{ flex: 1, padding: 12, borderRadius: 12, border: 'none', background: saving ? '#ccc' : 'linear-gradient(135deg,#6C5CE7,#2DC6D6)', color: '#fff', fontSize: 14, fontWeight: 800, cursor: 'pointer' }}>{saving ? '저장 중...' : '💾 저장'}</button>
         </div>
+      </div>
+    </div>
+  )
+}
+
+// ───────── 지원 경로 관리 + 통계 (대표) ─────────
+function ChannelManager({ storeId, list }: { storeId: string; list: any[] }) {
+  const supabase = createSupabaseBrowserClient()
+  const [channels, setChannels] = useState<string[]>([...DEFAULT_CHANNELS])
+  const [nm, setNm] = useState('')
+  useEffect(() => { loadChannels(supabase, storeId).then(setChannels) }, [storeId])
+
+  async function persist(next: string[]) { setChannels(next); await saveChannels(supabase, storeId, next) }
+  function add() {
+    const v = nm.trim()
+    if (!v) return
+    if (channels.includes(v)) { alert('이미 있는 채널이에요'); return }
+    persist([...channels, v]); setNm('')
+  }
+  function del(c: string) {
+    if (!confirm(`"${c}" 채널을 목록에서 뺄까요?\n이미 등록된 면접자의 경로 기록은 그대로 남아요.`)) return
+    persist(channels.filter(x => x !== c))
+  }
+
+  const mine = list.filter(i => i.store_id === storeId)
+  const names = Array.from(new Set([...channels, ...mine.map(i => i.channel).filter(Boolean)]))
+  const rows = [...names, '(미선택)'].map(c => {
+    const items = mine.filter(i => (c === '(미선택)' ? !i.channel : i.channel === c))
+    const interviewed = items.filter(i => i.attend === 'came' || i.result).length
+    const pass = items.filter(i => i.result === 'pass').length
+    return { c, total: items.length, interviewed, pass }
+  }).filter(r => r.total > 0 || channels.includes(r.c))
+
+  return (
+    <div style={{ ...bx, marginTop: 14 }}>
+      <div style={{ fontSize: 14, fontWeight: 800, marginBottom: 4 }}>📣 지원 경로 (이 지점)</div>
+      <div style={{ fontSize: 11, color: '#999', lineHeight: 1.6, marginBottom: 10 }}>면접 예약할 때 고를 수 있는 채널이에요. 아래 숫자는 이 지점에 등록된 면접 기준이에요.</div>
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+        {channels.map(c => (
+          <span key={c} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '6px 6px 6px 12px', borderRadius: 16, background: '#F1EFFC', color: '#6C5CE7', fontSize: 12, fontWeight: 700 }}>
+            {c}<button onClick={() => del(c)} style={{ border: 'none', background: 'none', color: '#a99', cursor: 'pointer', fontSize: 12, padding: '0 4px' }}>✕</button>
+          </span>
+        ))}
+      </div>
+      <div style={{ display: 'flex', gap: 6, marginBottom: 12 }}>
+        <input value={nm} onChange={e => setNm(e.target.value)} onKeyDown={e => e.key === 'Enter' && add()} placeholder="새 채널 이름 (예: 인스타, 지인 소개)" style={inp} />
+        <button onClick={add} style={{ padding: '0 16px', borderRadius: 10, border: 'none', background: '#6C5CE7', color: '#fff', fontSize: 13, fontWeight: 800, cursor: 'pointer', flexShrink: 0 }}>추가</button>
+      </div>
+      <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 6 }}>채널별 현황</div>
+      <div style={{ fontSize: 11 }}>
+        <div style={{ display: 'flex', color: '#aaa', padding: '4px 2px', borderBottom: '1px solid #EEF0F3' }}>
+          <span style={{ flex: 1.4 }}>채널</span><span style={{ flex: 1, textAlign: 'right' }}>지원</span><span style={{ flex: 1, textAlign: 'right' }}>면접 봄</span><span style={{ flex: 1, textAlign: 'right' }}>합격</span><span style={{ flex: 1, textAlign: 'right' }}>합격률</span>
+        </div>
+        {rows.map(r => (
+          <div key={r.c} style={{ display: 'flex', padding: '7px 2px', borderBottom: '1px solid #F5F6F8', color: '#333', fontSize: 12 }}>
+            <span style={{ flex: 1.4, fontWeight: 700 }}>{r.c}</span>
+            <span style={{ flex: 1, textAlign: 'right' }}>{r.total}</span>
+            <span style={{ flex: 1, textAlign: 'right' }}>{r.interviewed}</span>
+            <span style={{ flex: 1, textAlign: 'right', color: '#00B894', fontWeight: 700 }}>{r.pass}</span>
+            <span style={{ flex: 1, textAlign: 'right', color: '#888' }}>{r.interviewed > 0 ? `${Math.round((r.pass / r.interviewed) * 100)}%` : '-'}</span>
+          </div>
+        ))}
       </div>
     </div>
   )
@@ -484,10 +605,17 @@ export default function InterviewPage() {
     const partIds = owner ? sl.map((x: any) => x.id) : [sid]
     let lq = supabase.from('interviews').select(LIST_COLS).in('store_id', ids)
     if (af) lq = lq.gte('created_at', af)
-    const [{ data: p }, { data: l }] = await Promise.all([
+    let [{ data: p }, { data: l, error: lErr }] = await Promise.all([
       supabase.from('interview_parts').select('*').in('store_id', partIds).order('created_at'),
       lq.order('scheduled_at', { ascending: false }).limit(1000),
-    ])
+    ]) as any
+    if (lErr && String(lErr.message || '').includes('channel')) {
+      LIST_COLS = BASE_COLS   // 아직 채널 칸이 없는 DB — 채널 없이 계속 동작
+      let lq2 = supabase.from('interviews').select(LIST_COLS).in('store_id', ids)
+      if (af) lq2 = lq2.gte('created_at', af)
+      const r2 = await lq2.order('scheduled_at', { ascending: false }).limit(1000)
+      l = r2.data
+    }
     let partRows = p || []
     // 대표가 처음 열었을 때 현재 지점에 파트가 하나도 없으면 "홀 직원" 파트를 기본 양식과 함께 자동 생성 (한 번만)
     if (owner && !partRows.some((x: any) => x.store_id === sid) && !autoSeeded.current) {
@@ -651,6 +779,7 @@ export default function InterviewPage() {
             </label>
             <button onClick={addPart} style={{ width: '100%', padding: 11, borderRadius: 10, border: 'none', background: '#6C5CE7', color: '#fff', fontSize: 13, fontWeight: 800, cursor: 'pointer' }}>파트 만들기</button>
           </div>
+          <ChannelManager key={'ch' + (formStore || store.id)} storeId={formStore || store.id} list={list} />
           <SmsTemplateEditor key={formStore || store.id} storeId={formStore || store.id} storeName={stores.find((x: any) => x.id === (formStore || store.id))?.name || store.name} />
         </>
       ) : (
