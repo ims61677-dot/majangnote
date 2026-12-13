@@ -154,7 +154,8 @@ function ResignModal({ profile, storeId, onClose, onSaved }: {
     try {
       // ★ inactive_from: 퇴사일 기준 다음달 1일 (당월까지는 출퇴근에서 보임)
       const inactiveFrom = nextMonthFirst(resignDate)
-      await supabase.from('store_members')
+      // 1) 이 지점 소속을 퇴사로 저장 — 실패하면 아래 단계는 진행하지 않고 오류를 보여줘요
+      const { data: updated, error: upErr } = await supabase.from('store_members')
         .update({
           active: false,
           resigned: true,
@@ -164,12 +165,16 @@ function ResignModal({ profile, storeId, onClose, onSaved }: {
           inactive_from: inactiveFrom,
         })
         .eq('store_id', storeId).eq('profile_id', profile.id)
-      await supabase.from('profiles').update({ resigned: true }).eq('id', profile.id)
+        .select('id')
+      if (upErr) throw new Error(upErr.message)
+      if (!updated || updated.length === 0) throw new Error('이 지점의 소속 정보를 찾지 못했어요')
       await supabase.from('push_subscriptions').delete().eq('store_id', storeId).eq('profile_id', profile.id)
-      // 다른 매장에 재직 중이 아니면 PIN을 무작위로 바꿔서 예전 PIN으로 못 들어오게 해요 (복직 시엔 'PIN 초기화'로 다시 설정)
+      // 2) 다른 지점에 재직 중이면 프로필 퇴사 표시/PIN 변경을 하지 않아요 (다른 지점 로그인에 영향 방지)
       let pinChanged = false
       const { data: otherActive } = await supabase.from('store_members').select('id').eq('profile_id', profile.id).eq('active', true).limit(1)
       if (!otherActive || otherActive.length === 0) {
+        await supabase.from('profiles').update({ resigned: true }).eq('id', profile.id)
+        // 로그인할 수 없도록 PIN을 무작위로 변경 (복직 시엔 'PIN 초기화'로 다시 설정)
         const WEAK = ['1234', '0000', '9999', '1111', '2222', '3333', '4444', '5555', '6666', '7777', '8888', '9876']
         let newPin = ''
         do { newPin = String(Math.floor(Math.random() * 10000)).padStart(4, '0') } while (WEAK.includes(newPin))
@@ -178,7 +183,7 @@ function ResignModal({ profile, storeId, onClose, onSaved }: {
       }
       alert(`✅ "${profile.nm}" 퇴사 처리 완료\n${inactiveFrom} 부터 출퇴근 목록에서 제외됩니다.${pinChanged ? '\n\n🔒 PIN도 무작위로 변경되어 로그인할 수 없어요.' : ''}`)
       onSaved(); onClose()
-    } catch (e: any) { alert('처리 실패: ' + e?.message) }
+    } catch (e: any) { alert('퇴사 처리에 실패했어요. 아무것도 변경되지 않았어요.\n\n오류: ' + (e?.message || e)) }
     finally { setSaving(false) }
   }
 
