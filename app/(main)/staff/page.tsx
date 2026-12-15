@@ -10,7 +10,9 @@ const ROLE_COLORS: Record<string,string> = { owner:'#FF6B35', manager:'#6C5CE7',
 // inactive_from: 비활성/퇴사 처리된 달의 말일 다음날 = 다음달 1일
 function nextMonthFirst(dateStr?: string) {
   const base = dateStr ? new Date(dateStr) : new Date()
-  return `${base.getFullYear()}-${String(base.getMonth() + 2).padStart(2,'0')}-01`
+  // 12월이면 다음 해 1월로 넘어가야 해요 (예전엔 "2026-13-01"이 되어 12월에는 퇴사/비활성 저장이 실패했어요)
+  const next = new Date(base.getFullYear(), base.getMonth() + 1, 1)
+  return `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2,'0')}-01`
 }
 
 function EditInfoModal({ profile, member, storeId, onClose, onSaved }: {
